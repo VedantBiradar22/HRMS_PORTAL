@@ -1,33 +1,28 @@
-from datetime import date as dt_date
-from typing import Literal, Optional
+from datetime import date
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
-from routers.auth import get_current_user, require_admin
+from routers.auth import get_current_user
 
 router = APIRouter(prefix="/api/leaves", tags=["Leaves"])
 
-DEFAULT_LEAVE_QUOTA = {
-    "Casual Leave": 12,
-    "Sick Leave": 10,
-    "Earned Leave": 15,
-}
 
-
-class LeaveApplyRequest(BaseModel):
-    employee_id: int = Field(..., ge=1)
-    leave_type: str = Field(default="Casual Leave", min_length=1, max_length=60)
-    start_date: str
-    end_date: str
-    reason: Optional[str] = Field(default="")
+class LeaveCreate(BaseModel):
+    employee_id: int
+    leave_type: str = Field(default="Casual Leave", max_length=60)
+    start_date: date
+    end_date: date
+    days: int = Field(default=1, ge=1)
+    reason: str = Field(default="", max_length=255)
 
 
 class LeaveStatusUpdate(BaseModel):
-    status: Literal["pending", "approved", "rejected"]
+    status: str = Field(..., max_length=20)
 
 
 def ensure_leaves_table(db: Session) -> None:
@@ -35,7 +30,7 @@ def ensure_leaves_table(db: Session) -> None:
         text(
             """
             CREATE TABLE IF NOT EXISTS leaves (
-                id INT AUTO_INCREMENT PRIMARY KEY,
+                id SERIAL PRIMARY KEY,
                 employee_id INT NOT NULL,
                 leave_type VARCHAR(60) NOT NULL DEFAULT 'Casual Leave',
                 start_date DATE NOT NULL,
@@ -43,252 +38,158 @@ def ensure_leaves_table(db: Session) -> None:
                 days INT NOT NULL DEFAULT 1,
                 reason VARCHAR(255) DEFAULT '',
                 status VARCHAR(20) NOT NULL DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                INDEX idx_leave_emp (employee_id),
-                INDEX idx_leave_status (status)
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
     )
+    db.execute(text("CREATE INDEX IF NOT EXISTS idx_leave_emp ON leaves (employee_id)"))
+    db.execute(text("CREATE INDEX IF NOT EXISTS idx_leave_status ON leaves (status)"))
     db.commit()
 
 
-def _parse_range_days(start_str: str, end_str: str) -> tuple[str, str, int]:
-    try:
-        s_date = dt_date.fromisoformat(str(start_str).strip()[:10])
-        e_date = dt_date.fromisoformat(str(end_str).strip()[:10])
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Dates must be in YYYY-MM-DD format.",
-        )
-    if e_date < s_date:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="End date cannot be earlier than start date.",
-        )
-    days = (e_date - s_date).days + 1
-    return s_date.isoformat(), e_date.isoformat(), days
+def _serialize_leave(row) -> dict:
+    m = dict(row._mapping)
+    return {
+        "id": m["id"],
+        "employee_id": m["employee_id"],
+        "employee_name": m.get("employee_name"),
+        "employee_email": m.get("employee_email"),
+        "department": m.get("department"),
+        "leave_type": m["leave_type"],
+        "start_date": str(m["start_date"]),
+        "end_date": str(m["end_date"]),
+        "days": m["days"],
+        "reason": m["reason"] or "",
+        "status": m["status"],
+        "created_at": str(m["created_at"]) if m.get("created_at") else None,
+    }
 
 
 @router.get("/")
 def list_leaves(
+    status: Optional[str] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
 ):
     ensure_leaves_table(db)
-    is_admin = str(current_user.get("role") or "").lower() == "admin"
 
-    if is_admin:
-        rows = db.execute(
-            text(
-                """
-                SELECT
-                    id,
-                    employee_id,
-                    leave_type,
-                    DATE_FORMAT(start_date, '%Y-%m-%d') AS start_date,
-                    DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date,
-                    days,
-                    reason,
-                    status
-                FROM leaves
-                ORDER BY id DESC
-                """
-            )
-        ).mappings().all()
-    else:
-        rows = db.execute(
-            text(
-                """
-                SELECT
-                    id,
-                    employee_id,
-                    leave_type,
-                    DATE_FORMAT(start_date, '%Y-%m-%d') AS start_date,
-                    DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date,
-                    days,
-                    reason,
-                    status
-                FROM leaves
-                WHERE employee_id = :emp_id
-                ORDER BY id DESC
-                """
-            ),
-            {"emp_id": int(current_user["employee_id"])},
-        ).mappings().all()
+    query = """
+        SELECT
+            l.id,
+            l.employee_id,
+            e.name AS employee_name,
+            e.email AS employee_email,
+            e.department AS department,
+            l.leave_type,
+            l.start_date,
+            l.end_date,
+            l.days,
+            l.reason,
+            l.status,
+            l.created_at
+        FROM leaves l
+        LEFT JOIN employees e ON e.id = l.employee_id
+        WHERE 1=1
+    """
+    params = {}
 
-    return [
-        {
-            "id": int(r["id"]),
-            "employee_id": int(r["employee_id"]),
-            "leave_type": r["leave_type"],
-            "start_date": str(r["start_date"]),
-            "end_date": str(r["end_date"]),
-            "days": int(r["days"] or 1),
-            "reason": r["reason"] or "",
-            "status": str(r["status"] or "pending").lower(),
-        }
-        for r in rows
-    ]
+    if status and status.strip().lower() != "all":
+        query += " AND LOWER(l.status) = LOWER(:status)"
+        params["status"] = status.strip()
+
+    if employee_id is not None:
+        query += " AND l.employee_id = :employee_id"
+        params["employee_id"] = employee_id
+
+    query += " ORDER BY l.id DESC"
+    rows = db.execute(text(query), params).fetchall()
+    return [_serialize_leave(r) for r in rows]
 
 
-@router.get("/balance/{employee_id}")
-def get_leave_balance(
-    employee_id: int,
+@router.post("/", status_code=201)
+def create_leave(
+    payload: LeaveCreate,
     db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
 ):
     ensure_leaves_table(db)
+
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="End date cannot be before start date.")
+
     emp = db.execute(
-        text("SELECT id, name FROM employees WHERE id = :emp_id"),
-        {"emp_id": employee_id},
-    ).mappings().first()
-    if not emp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Employee #{employee_id} not found.",
-        )
-
-    used_rows = db.execute(
-        text(
-            """
-            SELECT leave_type, COALESCE(SUM(days), 0) AS used_days
-            FROM leaves
-            WHERE employee_id = :emp_id AND LOWER(status) = 'approved'
-            GROUP BY leave_type
-            """
-        ),
-        {"emp_id": employee_id},
-    ).mappings().all()
-
-    used_map = {str(r["leave_type"]): int(r["used_days"] or 0) for r in used_rows}
-    remaining = {}
-    for l_type, quota in DEFAULT_LEAVE_QUOTA.items():
-        used = used_map.get(l_type, 0)
-        remaining[l_type] = max(0, quota - used)
-
-    return {
-        "employee_id": int(emp["id"]),
-        "employee_name": emp["name"],
-        "quota": DEFAULT_LEAVE_QUOTA,
-        "used_approved_days": used_map,
-        "remaining_days": remaining,
-    }
-
-
-@router.post("/", status_code=status.HTTP_201_CREATED)
-def apply_leave(
-    payload: LeaveApplyRequest,
-    db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
-):
-    ensure_leaves_table(db)
-    emp = db.execute(
-        text("SELECT id FROM employees WHERE id = :emp_id"),
+        text("SELECT id, name, email, department FROM employees WHERE id = :emp_id"),
         {"emp_id": payload.employee_id},
-    ).first()
+    ).fetchone()
     if not emp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Employee #{payload.employee_id} not found.",
-        )
+        raise HTTPException(status_code=404, detail="Employee not found.")
 
-    s_iso, e_iso, days = _parse_range_days(payload.start_date, payload.end_date)
-    l_type = payload.leave_type.strip() or "Casual Leave"
+    computed_days = max(payload.days, (payload.end_date - payload.start_date).days + 1)
 
-    res = db.execute(
+    inserted = db.execute(
         text(
             """
             INSERT INTO leaves (employee_id, leave_type, start_date, end_date, days, reason, status)
-            VALUES (:emp_id, :leave_type, :start_date, :end_date, :days, :reason, 'pending')
+            VALUES (:employee_id, :leave_type, :start_date, :end_date, :days, :reason, 'pending')
+            RETURNING id, employee_id, leave_type, start_date, end_date, days, reason, status, created_at
             """
         ),
         {
-            "emp_id": payload.employee_id,
-            "leave_type": l_type,
-            "start_date": s_iso,
-            "end_date": e_iso,
-            "days": days,
-            "reason": (payload.reason or "").strip(),
+            "employee_id": payload.employee_id,
+            "leave_type": payload.leave_type.strip() or "Casual Leave",
+            "start_date": payload.start_date,
+            "end_date": payload.end_date,
+            "days": computed_days,
+            "reason": payload.reason.strip(),
         },
-    )
+    ).fetchone()
     db.commit()
-    new_id = int(res.lastrowid)
 
-    return {
-        "id": new_id,
-        "employee_id": int(payload.employee_id),
-        "leave_type": l_type,
-        "start_date": s_iso,
-        "end_date": e_iso,
-        "days": days,
-        "reason": (payload.reason or "").strip(),
-        "status": "pending",
-    }
+    data = dict(inserted._mapping)
+    data["employee_name"] = emp._mapping["name"]
+    data["employee_email"] = emp._mapping["email"]
+    data["department"] = emp._mapping["department"]
+    return _serialize_leave(type("RowObj", (), {"_mapping": data})())
 
 
 @router.patch("/{leave_id}/status")
+@router.put("/{leave_id}/status")
 def update_leave_status(
     leave_id: int,
     payload: LeaveStatusUpdate,
     db: Session = Depends(get_db),
-    _: dict = Depends(require_admin),
+    current_user=Depends(get_current_user),
 ):
     ensure_leaves_table(db)
-    existing = db.execute(
-        text("SELECT id FROM leaves WHERE id = :leave_id"),
-        {"leave_id": leave_id},
-    ).first()
-    if not existing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Leave request #{leave_id} not found.",
-        )
 
-    db.execute(
-        text("UPDATE leaves SET status = :status WHERE id = :leave_id"),
-        {"status": payload.status.lower(), "leave_id": leave_id},
-    )
-    db.commit()
+    normalized_status = payload.status.strip().lower()
+    if normalized_status not in ("pending", "approved", "rejected"):
+        raise HTTPException(status_code=400, detail="Invalid status value.")
 
-    row = db.execute(
+    updated = db.execute(
         text(
             """
-            SELECT
-                id,
-                employee_id,
-                leave_type,
-                DATE_FORMAT(start_date, '%Y-%m-%d') AS start_date,
-                DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date,
-                days,
-                reason,
-                status
-            FROM leaves
+            UPDATE leaves
+            SET status = :status
             WHERE id = :leave_id
+            RETURNING id, employee_id, leave_type, start_date, end_date, days, reason, status, created_at
             """
         ),
-        {"leave_id": leave_id},
-    ).mappings().first()
-
-    return dict(row)
-
-
-@router.delete("/{leave_id}", status_code=status.HTTP_200_OK)
-def delete_leave(
-    leave_id: int,
-    db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
-):
-    ensure_leaves_table(db)
-    res = db.execute(
-        text("DELETE FROM leaves WHERE id = :leave_id"),
-        {"leave_id": leave_id},
-    )
+        {"status": normalized_status, "leave_id": leave_id},
+    ).fetchone()
+    if not updated:
+        raise HTTPException(status_code=404, detail="Leave request not found.")
     db.commit()
-    if res.rowcount == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Leave request #{leave_id} not found.",
-        )
-    return {"message": f"Leave request #{leave_id} deleted."}
+
+    emp = db.execute(
+        text("SELECT name, email, department FROM employees WHERE id = :emp_id"),
+        {"emp_id": updated._mapping["employee_id"]},
+    ).fetchone()
+    data = dict(updated._mapping)
+    if emp:
+        data["employee_name"] = emp._mapping["name"]
+        data["employee_email"] = emp._mapping["email"]
+        data["department"] = emp._mapping["department"]
+    return _serialize_leave(type("RowObj", (), {"_mapping": data})())

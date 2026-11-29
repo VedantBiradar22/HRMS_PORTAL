@@ -1,7 +1,7 @@
-from datetime import date as dt_date
+from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -12,11 +12,10 @@ from routers.auth import get_current_user
 router = APIRouter(prefix="/api/attendance", tags=["Attendance"])
 
 
-class AttendanceCreate(BaseModel):
-    employee_id: int = Field(..., ge=1)
-    record_date: Optional[str] = None
-    date: Optional[str] = None
-    status: str = Field(default="present")
+class AttendanceMark(BaseModel):
+    employee_id: int
+    record_date: Optional[date] = None
+    status: str = Field(default="present", max_length=30)
 
 
 def ensure_attendance_table(db: Session) -> None:
@@ -24,159 +23,144 @@ def ensure_attendance_table(db: Session) -> None:
         text(
             """
             CREATE TABLE IF NOT EXISTS attendance (
-                id INT AUTO_INCREMENT PRIMARY KEY,
+                id SERIAL PRIMARY KEY,
                 employee_id INT NOT NULL,
                 record_date DATE NOT NULL,
                 status VARCHAR(30) NOT NULL DEFAULT 'present',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uq_emp_date (employee_id, record_date),
-                INDEX idx_emp_id (employee_id),
-                INDEX idx_record_date (record_date)
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
     )
+    db.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_emp_date ON attendance (employee_id, record_date)"
+        )
+    )
+    db.execute(text("CREATE INDEX IF NOT EXISTS idx_emp_id ON attendance (employee_id)"))
+    db.execute(
+        text("CREATE INDEX IF NOT EXISTS idx_record_date ON attendance (record_date)")
+    )
     db.commit()
 
 
-def _normalize_date(raw: Optional[str]) -> str:
-    if not raw:
-        return dt_date.today().isoformat()
-    cleaned = str(raw).strip()[:10]
-    try:
-        return dt_date.fromisoformat(cleaned).isoformat()
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid date format. Use YYYY-MM-DD.",
-        )
+def _serialize_attendance(row) -> dict:
+    m = dict(row._mapping)
+    return {
+        "id": m["id"],
+        "employee_id": m["employee_id"],
+        "employee_name": m.get("employee_name"),
+        "employee_email": m.get("employee_email"),
+        "department": m.get("department"),
+        "record_date": str(m["record_date"]),
+        "status": m["status"],
+        "created_at": str(m["created_at"]) if m.get("created_at") else None,
+    }
 
 
 @router.get("/")
 def list_all_attendance(
+    record_date: Optional[date] = Query(default=None),
     db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
 ):
     ensure_attendance_table(db)
-    rows = db.execute(
-        text(
-            """
-            SELECT id, employee_id, DATE_FORMAT(record_date, '%Y-%m-%d') AS record_date, status
-            FROM attendance
-            ORDER BY record_date DESC, id DESC
-            """
-        )
-    ).mappings().all()
 
-    return [
-        {
-            "id": int(r["id"]),
-            "employee_id": int(r["employee_id"]),
-            "emp_id": int(r["employee_id"]),
-            "record_date": str(r["record_date"]),
-            "date": str(r["record_date"]),
-            "status": str(r["status"] or "present").lower(),
-        }
-        for r in rows
-    ]
+    query = """
+        SELECT
+            a.id,
+            a.employee_id,
+            e.name AS employee_name,
+            e.email AS employee_email,
+            e.department AS department,
+            a.record_date,
+            a.status,
+            a.created_at
+        FROM attendance a
+        LEFT JOIN employees e ON e.id = a.employee_id
+        WHERE 1=1
+    """
+    params = {}
+
+    if record_date is not None:
+        query += " AND a.record_date = :record_date"
+        params["record_date"] = record_date
+
+    query += " ORDER BY a.record_date DESC, a.id DESC"
+    rows = db.execute(text(query), params).fetchall()
+    return [_serialize_attendance(r) for r in rows]
 
 
 @router.get("/{employee_id}")
 def get_employee_attendance(
     employee_id: int,
     db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
 ):
     ensure_attendance_table(db)
+
     rows = db.execute(
         text(
             """
-            SELECT id, employee_id, DATE_FORMAT(record_date, '%Y-%m-%d') AS record_date, status
-            FROM attendance
-            WHERE employee_id = :emp_id
-            ORDER BY record_date DESC, id DESC
+            SELECT
+                a.id,
+                a.employee_id,
+                e.name AS employee_name,
+                e.email AS employee_email,
+                e.department AS department,
+                a.record_date,
+                a.status,
+                a.created_at
+            FROM attendance a
+            LEFT JOIN employees e ON e.id = a.employee_id
+            WHERE a.employee_id = :employee_id
+            ORDER BY a.record_date DESC, a.id DESC
             """
         ),
-        {"emp_id": employee_id},
-    ).mappings().all()
-
-    return [
-        {
-            "id": int(r["id"]),
-            "employee_id": int(r["employee_id"]),
-            "emp_id": int(r["employee_id"]),
-            "record_date": str(r["record_date"]),
-            "date": str(r["record_date"]),
-            "status": str(r["status"] or "present").lower(),
-        }
-        for r in rows
-    ]
+        {"employee_id": employee_id},
+    ).fetchall()
+    return [_serialize_attendance(r) for r in rows]
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED)
+@router.post("/mark")
+@router.post("/")
 def mark_attendance(
-    payload: AttendanceCreate,
+    payload: AttendanceMark,
     db: Session = Depends(get_db),
-    _: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
 ):
     ensure_attendance_table(db)
 
     emp = db.execute(
-        text("SELECT id FROM employees WHERE id = :emp_id"),
+        text("SELECT id, name, email, department FROM employees WHERE id = :emp_id"),
         {"emp_id": payload.employee_id},
-    ).first()
+    ).fetchone()
     if not emp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Employee #{payload.employee_id} not found.",
-        )
+        raise HTTPException(status_code=404, detail="Employee not found.")
 
-    target_date = _normalize_date(payload.record_date or payload.date)
-    clean_status = str(payload.status or "present").strip().lower()
-    if clean_status not in ("present", "half-day", "half_day", "absent"):
-        clean_status = "present"
+    target_date = payload.record_date or date.today()
+    normalized_status = payload.status.strip().lower() or "present"
 
-    existing = db.execute(
+    row = db.execute(
         text(
             """
-            SELECT id
-            FROM attendance
-            WHERE employee_id = :emp_id AND record_date = :rec_date
-            LIMIT 1
+            INSERT INTO attendance (employee_id, record_date, status)
+            VALUES (:employee_id, :record_date, :status)
+            ON CONFLICT (employee_id, record_date)
+            DO UPDATE SET status = EXCLUDED.status
+            RETURNING id, employee_id, record_date, status, created_at
             """
         ),
-        {"emp_id": payload.employee_id, "rec_date": target_date},
-    ).mappings().first()
+        {
+            "employee_id": payload.employee_id,
+            "record_date": target_date,
+            "status": normalized_status,
+        },
+    ).fetchone()
+    db.commit()
 
-    if existing:
-        db.execute(
-            text("UPDATE attendance SET status = :status WHERE id = :rec_id"),
-            {"status": clean_status, "rec_id": existing["id"]},
-        )
-        db.commit()
-        rec_id = int(existing["id"])
-    else:
-        res = db.execute(
-            text(
-                """
-                INSERT INTO attendance (employee_id, record_date, status)
-                VALUES (:emp_id, :rec_date, :status)
-                """
-            ),
-            {
-                "emp_id": payload.employee_id,
-                "rec_date": target_date,
-                "status": clean_status,
-            },
-        )
-        db.commit()
-        rec_id = int(res.lastrowid)
-
-    return {
-        "id": rec_id,
-        "employee_id": int(payload.employee_id),
-        "emp_id": int(payload.employee_id),
-        "record_date": target_date,
-        "date": target_date,
-        "status": clean_status,
-    }
+    data = dict(row._mapping)
+    data["employee_name"] = emp._mapping["name"]
+    data["employee_email"] = emp._mapping["email"]
+    data["department"] = emp._mapping["department"]
+    return _serialize_attendance(type("RowObj", (), {"_mapping": data})())
