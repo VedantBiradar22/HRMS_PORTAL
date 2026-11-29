@@ -1,8 +1,10 @@
+import base64
+import json
 import os
 import random
-import smtplib
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
-from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Optional
 
@@ -167,35 +169,60 @@ def get_current_user(
 
 
 def _send_otp_email(to_email: str, otp_code: str) -> tuple[bool, Optional[str]]:
-    smtp_host = (os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
-    smtp_port = int((os.getenv("SMTP_PORT") or "587").strip())
-    smtp_user = (os.getenv("SMTP_USER") or "").strip()
-    smtp_pass = (os.getenv("SMTP_PASS") or "").strip()
-    smtp_from = (os.getenv("SMTP_FROM") or smtp_user or "noreply@company.com").strip()
+    client_id = (os.getenv("GMAIL_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("GMAIL_CLIENT_SECRET") or "").strip()
+    refresh_token = (os.getenv("GMAIL_REFRESH_TOKEN") or "").strip()
+    sender = (os.getenv("GMAIL_SENDER") or os.getenv("SMTP_FROM") or "").strip()
 
-    if not smtp_user or not smtp_pass:
-        return False, "SMTP credentials not configured"
-
-    msg = MIMEMultipart()
-    msg["From"] = smtp_from
-    msg["To"] = to_email
-    msg["Subject"] = "HRMS Portal — Password Reset OTP"
-    body = (
-        f"Hello,\n\n"
-        f"Your 6-digit OTP to reset your HRMS Portal password is: {otp_code}\n"
-        f"This OTP is valid for 10 minutes.\n\n"
-        f"If you did not request this, please ignore this email."
-    )
-    msg.attach(MIMEText(body, "plain"))
+    if not all([client_id, client_secret, refresh_token, sender]):
+        return False, "Gmail API credentials not configured"
 
     try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(smtp_user, smtp_pass)
-            server.sendmail(smtp_from, [to_email], msg.as_string())
-        return True, None
+        token_data = urllib.parse.urlencode(
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8")
+        token_req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=token_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(token_req, timeout=15) as resp:
+            access_token = json.loads(resp.read().decode("utf-8")).get("access_token")
+
+        if not access_token:
+            return False, "Failed to obtain Gmail access token"
+
+        msg = MIMEText(
+            f"Hello,\n\n"
+            f"Your 6-digit OTP to reset your HRMS Portal password is: {otp_code}\n"
+            f"This OTP is valid for 10 minutes.\n\n"
+            f"If you did not request this, please ignore this email."
+        )
+        msg["From"] = sender
+        msg["To"] = to_email
+        msg["Subject"] = "HRMS Portal — Password Reset OTP"
+
+        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+        send_payload = json.dumps({"raw": raw_b64}).encode("utf-8")
+        send_req = urllib.request.Request(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            data=send_payload,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(send_req, timeout=15) as resp:
+            if 200 <= resp.status < 300:
+                return True, None
+            return False, f"Gmail API returned status {resp.status}"
     except Exception as exc:
         return False, str(exc)
 
