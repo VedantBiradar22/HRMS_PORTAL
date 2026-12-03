@@ -1,8 +1,8 @@
-from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -12,207 +12,304 @@ from routers.auth import get_current_user
 router = APIRouter(prefix="/api/payroll", tags=["Payroll"])
 
 
-class PayslipGenerateRequest(BaseModel):
+class PayrollCreateRequest(BaseModel):
     employee_id: int
-    month: Optional[str] = Field(default=None, max_length=20)
-    pay_month: Optional[str] = Field(default=None, max_length=20)
-    basic_salary: Optional[int] = Field(default=None, ge=0)
-    allowances: int = Field(default=0, ge=0)
-    deductions: Optional[int] = Field(default=None, ge=0)
-    status: str = Field(default="paid", max_length=20)
+    pay_period: str
+    basic_pay: Optional[float] = None
+    allowances: float = 0.0
+    deductions: float = 0.0
+    status: str = "pending"
 
 
-def ensure_payroll_table(db: Session) -> None:
+class PayrollStatusUpdateRequest(BaseModel):
+    status: str
+
+
+def _ensure_payroll_table(db: Session) -> None:
     db.execute(
         text(
             """
-            CREATE TABLE IF NOT EXISTS payroll_slips (
+            CREATE TABLE IF NOT EXISTS payroll (
                 id SERIAL PRIMARY KEY,
-                employee_id INT NOT NULL,
-                month VARCHAR(20) NOT NULL,
-                basic_salary INT NOT NULL DEFAULT 0,
-                gross_salary INT NOT NULL DEFAULT 0,
-                deductions INT NOT NULL DEFAULT 0,
-                net_salary INT NOT NULL DEFAULT 0,
-                status VARCHAR(20) NOT NULL DEFAULT 'paid',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                employee_id INTEGER NOT NULL,
+                employee_email VARCHAR(255) NOT NULL,
+                pay_period VARCHAR(50) NOT NULL,
+                basic_pay NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                allowances NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                deductions NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                net_pay NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                status VARCHAR(50) NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
             )
             """
-        )
-    )
-    db.execute(
-        text("CREATE INDEX IF NOT EXISTS idx_payroll_emp ON payroll_slips (employee_id)")
-    )
-    db.execute(
-        text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_payroll_slips_emp_month ON payroll_slips (employee_id, month)"
         )
     )
     db.commit()
 
 
-def _serialize_slip(row) -> dict:
-    m = dict(row._mapping)
+def _to_float(val) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, Decimal):
+        return float(val)
+    return float(val)
+
+
+def _serialize_payroll(row_map: dict) -> dict:
+    created = row_map.get("created_at")
+    basic = _to_float(row_map.get("basic_pay"))
+    allow = _to_float(row_map.get("allowances"))
+    deduct = _to_float(row_map.get("deductions"))
+    net_raw = row_map.get("net_pay")
+    net = _to_float(net_raw) if net_raw is not None else round(basic + allow - deduct, 2)
+
     return {
-        "id": m["id"],
-        "employee_id": m["employee_id"],
-        "employee_name": m.get("employee_name"),
-        "employee_email": m.get("employee_email"),
-        "department": m.get("department"),
-        "role": m.get("role"),
-        "month": m["month"],
-        "basic_salary": m["basic_salary"],
-        "gross_salary": m["gross_salary"],
-        "deductions": m["deductions"],
-        "net_salary": m["net_salary"],
-        "status": m["status"],
-        "created_at": str(m["created_at"]) if m.get("created_at") else None,
+        "id": row_map.get("id"),
+        "employee_id": row_map.get("employee_id"),
+        "employee_name": row_map.get("employee_name"),
+        "employee_email": row_map.get("employee_email"),
+        "department": row_map.get("department"),
+        "pay_period": row_map.get("pay_period"),
+        "basic_pay": basic,
+        "allowances": allow,
+        "deductions": deduct,
+        "net_pay": net,
+        "status": row_map.get("status") or "pending",
+        "created_at": str(created) if created is not None else None,
     }
 
 
 @router.get("/")
-def list_payroll_slips(
+def list_payroll(
     employee_id: Optional[int] = Query(default=None),
-    month: Optional[str] = Query(default=None),
+    pay_period: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
-    ensure_payroll_table(db)
+    _ensure_payroll_table(db)
 
     query = """
         SELECT
             p.id,
             p.employee_id,
             e.full_name AS employee_name,
-            e.email AS employee_email,
+            COALESCE(p.employee_email, e.email) AS employee_email,
             e.department AS department,
-            e.role AS role,
-            p.month,
-            p.basic_salary,
-            p.gross_salary,
+            p.pay_period,
+            p.basic_pay,
+            p.allowances,
             p.deductions,
-            p.net_salary,
+            p.net_pay,
             p.status,
             p.created_at
-        FROM payroll_slips p
+        FROM payroll p
         LEFT JOIN employees e ON e.id = p.employee_id
         WHERE 1=1
     """
-    params = {}
+    params: dict = {}
 
     if employee_id is not None:
         query += " AND p.employee_id = :employee_id"
         params["employee_id"] = employee_id
 
-    if month and month.strip():
-        query += " AND LOWER(p.month) = LOWER(:month)"
-        params["month"] = month.strip()
+    if pay_period is not None and pay_period.strip():
+        query += " AND p.pay_period = :pay_period"
+        params["pay_period"] = pay_period.strip()
 
     query += " ORDER BY p.id DESC"
-    rows = db.execute(text(query), params).fetchall()
-    return [_serialize_slip(r) for r in rows]
+
+    rows = db.execute(text(query), params).mappings().all()
+    return [_serialize_payroll(dict(r)) for r in rows]
 
 
-@router.get("/{employee_id}")
+@router.get("/employee/{employee_id}")
 def get_employee_payroll(
     employee_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
-    ensure_payroll_table(db)
+    _ensure_payroll_table(db)
 
-    rows = db.execute(
-        text(
-            """
-            SELECT
-                p.id,
-                p.employee_id,
-                e.full_name AS employee_name,
-                e.email AS employee_email,
-                e.department AS department,
-                e.role AS role,
-                p.month,
-                p.basic_salary,
-                p.gross_salary,
-                p.deductions,
-                p.net_salary,
-                p.status,
-                p.created_at
-            FROM payroll_slips p
-            LEFT JOIN employees e ON e.id = p.employee_id
-            WHERE p.employee_id = :employee_id
-            ORDER BY p.id DESC
-            """
-        ),
-        {"employee_id": employee_id},
-    ).fetchall()
-    return [_serialize_slip(r) for r in rows]
+    rows = (
+        db.execute(
+            text(
+                """
+                SELECT
+                    p.id,
+                    p.employee_id,
+                    e.full_name AS employee_name,
+                    COALESCE(p.employee_email, e.email) AS employee_email,
+                    e.department AS department,
+                    p.pay_period,
+                    p.basic_pay,
+                    p.allowances,
+                    p.deductions,
+                    p.net_pay,
+                    p.status,
+                    p.created_at
+                FROM payroll p
+                LEFT JOIN employees e ON e.id = p.employee_id
+                WHERE p.employee_id = :employee_id
+                ORDER BY p.id DESC
+                """
+            ),
+            {"employee_id": employee_id},
+        )
+        .mappings()
+        .all()
+    )
+    return [_serialize_payroll(dict(r)) for r in rows]
 
 
-@router.post("/generate", status_code=201)
-@router.post("/", status_code=201)
-def generate_payslip(
-    payload: PayslipGenerateRequest,
+@router.post("/")
+def create_payroll(
+    payload: PayrollCreateRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
-    ensure_payroll_table(db)
+    _ensure_payroll_table(db)
 
-    emp = db.execute(
-        text("SELECT id, full_name AS name, email, department, role, salary FROM employees WHERE id = :emp_id"),
-        {"emp_id": payload.employee_id},
-    ).fetchone()
+    emp = (
+        db.execute(
+            text(
+                """
+                SELECT id, full_name, email, department, salary
+                FROM employees
+                WHERE id = :emp_id
+                """
+            ),
+            {"emp_id": payload.employee_id},
+        )
+        .mappings()
+        .first()
+    )
     if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+        raise HTTPException(status_code=404, detail="Employee not found")
 
-    emp_map = dict(emp._mapping)
-    target_month = (payload.month or payload.pay_month or "").strip() or datetime.now().strftime("%B %Y")
-    base_sal = (
-        payload.basic_salary
-        if payload.basic_salary is not None
-        else int(emp_map.get("salary") or 50000)
+    base_salary = (
+        float(payload.basic_pay)
+        if payload.basic_pay is not None
+        else _to_float(emp.get("salary"))
     )
-    allowances = int(payload.allowances or 0)
-    gross_sal = base_sal + allowances
-    deductions = (
-        int(payload.deductions)
-        if payload.deductions is not None
-        else int(round(gross_sal * 0.10))
-    )
-    net_sal = max(gross_sal - deductions, 0)
-    slip_status = (payload.status or "paid").strip().lower() or "paid"
+    allowances_val = float(payload.allowances or 0.0)
+    deductions_val = float(payload.deductions or 0.0)
+    net_val = round(base_salary + allowances_val - deductions_val, 2)
+    clean_status = (payload.status or "pending").strip().lower()
 
-    row = db.execute(
-        text(
-            """
-            INSERT INTO payroll_slips
-                (employee_id, month, basic_salary, gross_salary, deductions, net_salary, status)
-            VALUES
-                (:employee_id, :month, :basic_salary, :gross_salary, :deductions, :net_salary, :status)
-            ON CONFLICT (employee_id, month) DO UPDATE SET
-                basic_salary = EXCLUDED.basic_salary,
-                gross_salary = EXCLUDED.gross_salary,
-                deductions = EXCLUDED.deductions,
-                net_salary = EXCLUDED.net_salary,
-                status = EXCLUDED.status
-            RETURNING id, employee_id, month, basic_salary, gross_salary, deductions, net_salary, status, created_at
-            """
-        ),
-        {
-            "employee_id": payload.employee_id,
-            "month": target_month,
-            "basic_salary": base_sal,
-            "gross_salary": gross_sal,
-            "deductions": deductions,
-            "net_salary": net_sal,
-            "status": slip_status,
-        },
-    ).fetchone()
+    row = (
+        db.execute(
+            text(
+                """
+                INSERT INTO payroll (
+                    employee_id,
+                    employee_email,
+                    pay_period,
+                    basic_pay,
+                    allowances,
+                    deductions,
+                    net_pay,
+                    status
+                )
+                VALUES (
+                    :employee_id,
+                    :employee_email,
+                    :pay_period,
+                    :basic_pay,
+                    :allowances,
+                    :deductions,
+                    :net_pay,
+                    :status
+                )
+                RETURNING
+                    id,
+                    employee_id,
+                    employee_email,
+                    pay_period,
+                    basic_pay,
+                    allowances,
+                    deductions,
+                    net_pay,
+                    status,
+                    created_at
+                """
+            ),
+            {
+                "employee_id": payload.employee_id,
+                "employee_email": emp["email"],
+                "pay_period": payload.pay_period.strip(),
+                "basic_pay": base_salary,
+                "allowances": allowances_val,
+                "deductions": deductions_val,
+                "net_pay": net_val,
+                "status": clean_status,
+            },
+        )
+        .mappings()
+        .first()
+    )
     db.commit()
 
-    data = dict(row._mapping)
-    data["employee_name"] = emp_map["name"]
-    data["employee_email"] = emp_map["email"]
-    data["department"] = emp_map["department"]
-    data["role"] = emp_map["role"]
-    return _serialize_slip(type("RowObj", (), {"_mapping": data})())
+    data = dict(row)
+    data["employee_name"] = emp["full_name"]
+    data["department"] = emp["department"]
+    return _serialize_payroll(data)
+
+
+@router.put("/{payroll_id}/status")
+@router.patch("/{payroll_id}/status")
+@router.put("/{payroll_id}/pay")
+@router.patch("/{payroll_id}/pay")
+@router.post("/{payroll_id}/pay")
+def update_payroll_status(
+    payroll_id: int,
+    payload: Optional[PayrollStatusUpdateRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _ensure_payroll_table(db)
+
+    next_status = (payload.status if payload and payload.status else "paid").strip().lower()
+    updated = (
+        db.execute(
+            text(
+                """
+                UPDATE payroll
+                SET status = :status
+                WHERE id = :payroll_id
+                RETURNING
+                    id,
+                    employee_id,
+                    employee_email,
+                    pay_period,
+                    basic_pay,
+                    allowances,
+                    deductions,
+                    net_pay,
+                    status,
+                    created_at
+                """
+            ),
+            {"status": next_status, "payroll_id": payroll_id},
+        )
+        .mappings()
+        .first()
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Payroll record not found")
+
+    db.commit()
+
+    emp = (
+        db.execute(
+            text("SELECT full_name, department FROM employees WHERE id = :emp_id"),
+            {"emp_id": updated["employee_id"]},
+        )
+        .mappings()
+        .first()
+    )
+
+    data = dict(updated)
+    if emp:
+        data["employee_name"] = emp["full_name"]
+        data["department"] = emp["department"]
+    return _serialize_payroll(data)
