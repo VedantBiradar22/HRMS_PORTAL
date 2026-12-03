@@ -1,60 +1,124 @@
-import base64
-import json
+﻿import json
 import os
 import random
-import urllib.parse
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from email.mime.text import MIMEText
-from typing import Optional
 
 import bcrypt
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, EmailStr
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
 
+load_dotenv()
+
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+security = HTTPBearer(auto_error=False)
 
+JWT_SECRET = os.getenv("JWT_SECRET", "hrms-super-secret-jwt-key-change-in-production")
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_HOURS = 24
+JWT_EXPIRE_HOURS = 24
 
-
-def _get_jwt_secret() -> str:
-    secret = (os.getenv("JWT_SECRET") or "").strip()
-    if len(secret) >= 32:
-        return secret
-    base = secret or "vedant_hrms_default_jwt_secret_key"
-    return (base * 3)[:64]
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+DEFAULT_MAIL_SENDER = "veduuuuuuuuuuu18@gmail.com"
+DEFAULT_MAIL_SENDER_NAME = "HRMS Portal"
 
 
 class LoginRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)
-    password: str = Field(..., min_length=1, max_length=128)
+    email: str
+    password: str
 
 
 class ForgotPasswordRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)
+    email: EmailStr
 
 
 class VerifyOtpRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)
-    otp: Optional[str] = Field(default=None, max_length=10)
-    otp_code: Optional[str] = Field(default=None, max_length=10)
+    email: EmailStr
+    otp: str
 
 
-class ResetPasswordRequest(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)
-    otp: Optional[str] = Field(default=None, max_length=10)
-    otp_code: Optional[str] = Field(default=None, max_length=10)
-    new_password: Optional[str] = Field(default=None, min_length=4, max_length=128)
-    password: Optional[str] = Field(default=None, min_length=4, max_length=128)
+class ResetPasswordOtpRequest(BaseModel):
+    email: EmailStr
+    otp: str
+    new_password: str
 
 
-def ensure_otp_table(db: Session) -> None:
+def _hash_password(plain_password: str) -> str:
+    return bcrypt.hashpw(plain_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def _verify_password(plain_password: str, stored_password: str) -> bool:
+    if not stored_password:
+        return False
+    if stored_password.startswith("$2b$") or stored_password.startswith("$2a$"):
+        try:
+            return bcrypt.checkpw(plain_password.encode("utf-8"), stored_password.encode("utf-8"))
+        except ValueError:
+            return False
+    return plain_password == stored_password
+
+
+def _create_access_token(emp_id: int, email: str, role: str) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS)
+    payload = {
+        "sub": str(emp_id),
+        "email": email,
+        "role": role,
+        "exp": expire,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    db: Session = Depends(get_db),
+):
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        emp_id = int(payload.get("sub"))
+    except (jwt.PyJWTError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    row = db.execute(
+        text(
+            """
+            SELECT id, full_name, email, department, designation, role, salary, is_active
+            FROM employees
+            WHERE id = :emp_id
+            """
+        ),
+        {"emp_id": emp_id},
+    ).mappings().first()
+
+    if not row:
+        raise HTTPException(status_code=401, detail="Employee not found")
+    if row.get("is_active") is False:
+        raise HTTPException(status_code=403, detail="Employee account is inactive")
+
+    return {
+        "id": row["id"],
+        "name": row["full_name"],
+        "full_name": row["full_name"],
+        "email": row["email"],
+        "department": row["department"] or "Engineering",
+        "designation": row["designation"] or "",
+        "role": row["role"] or "employee",
+        "salary": float(row["salary"]) if row["salary"] is not None else 0.0,
+    }
+
+
+def _ensure_otp_table(db: Session) -> None:
     db.execute(
         text(
             """
@@ -63,232 +127,135 @@ def ensure_otp_table(db: Session) -> None:
                 email VARCHAR(120) NOT NULL,
                 otp_code VARCHAR(10) NOT NULL,
                 expires_at TIMESTAMP NOT NULL,
-                used BOOLEAN NOT NULL DEFAULT FALSE,
+                used BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
-            """
-        )
-    )
-    db.execute(text("CREATE INDEX IF NOT EXISTS idx_otp_email ON password_reset_otps (email)"))
-    db.execute(
-        text(
-            """
-            DO $$
-            BEGIN
-                IF EXISTS (
-                    SELECT 1
-                    FROM information_schema.columns
-                    WHERE table_name = 'password_reset_otps'
-                      AND column_name = 'used'
-                      AND data_type = 'smallint'
-                ) THEN
-                    ALTER TABLE password_reset_otps ALTER COLUMN used DROP DEFAULT;
-                    ALTER TABLE password_reset_otps ALTER COLUMN used TYPE BOOLEAN USING (used <> 0);
-                    ALTER TABLE password_reset_otps ALTER COLUMN used SET DEFAULT FALSE;
-                END IF;
-            END $$;
             """
         )
     )
     db.commit()
 
 
-def _verify_password(plain_password: str, stored_password: Optional[str]) -> bool:
-    if not stored_password:
-        return False
-    stored = stored_password.strip()
-    if stored.startswith("$2a$") or stored.startswith("$2b$") or stored.startswith("$2y$"):
-        try:
-            return bcrypt.checkpw(plain_password.encode("utf-8"), stored.encode("utf-8"))
-        except ValueError:
-            return False
-    return plain_password == stored
+def _send_otp_email(to_email: str, otp_code: str) -> tuple[bool, str | None]:
+    load_dotenv()
+    api_key = (os.getenv("BREVO_API_KEY") or "").strip()
+    sender_email = (os.getenv("MAIL_SENDER") or DEFAULT_MAIL_SENDER).strip()
+    sender_name = (os.getenv("MAIL_SENDER_NAME") or DEFAULT_MAIL_SENDER_NAME).strip()
 
+    if not api_key:
+        return False, "BREVO_API_KEY is not configured in environment"
 
-def _hash_password(plain_password: str) -> str:
-    return bcrypt.hashpw(plain_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-
-
-def _create_access_token(emp_row: dict) -> str:
-    expire_at = datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
     payload = {
-        "sub": str(emp_row["id"]),
-        "user_id": emp_row["id"],
-        "email": emp_row["email"],
-        "role": emp_row.get("role") or "employee",
-        "exp": expire_at,
-    }
-    return jwt.encode(payload, _get_jwt_secret(), algorithm=JWT_ALGORITHM)
-
-
-def get_current_user(
-    authorization: Optional[str] = Header(default=None),
-    db: Session = Depends(get_db),
-):
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Not authenticated.")
-
-    token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing bearer token.")
-
-    try:
-        payload = jwt.decode(token, _get_jwt_secret(), algorithms=[JWT_ALGORITHM])
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token has expired. Please sign in again.")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid authentication token.")
-
-    user_id = payload.get("user_id") or payload.get("sub")
-    email = (payload.get("email") or "").strip().lower()
-
-    row = None
-    if user_id is not None:
-        try:
-            row = db.execute(
-                text(
-                    "SELECT id, name, email, department, role, salary FROM employees WHERE id = :id"
-                ),
-                {"id": int(user_id)},
-            ).fetchone()
-        except (ValueError, TypeError):
-            row = None
-
-    if not row and email:
-        row = db.execute(
-            text(
-                "SELECT id, name, email, department, role, salary FROM employees WHERE LOWER(email) = LOWER(:email)"
-            ),
-            {"email": email},
-        ).fetchone()
-
-    if not row:
-        raise HTTPException(status_code=401, detail="User not found.")
-
-    return dict(row._mapping)
-
-
-def _send_otp_email(to_email: str, otp_code: str) -> tuple[bool, Optional[str]]:
-    client_id = (os.getenv("GMAIL_CLIENT_ID") or "").strip()
-    client_secret = (os.getenv("GMAIL_CLIENT_SECRET") or "").strip()
-    refresh_token = (os.getenv("GMAIL_REFRESH_TOKEN") or "").strip()
-    sender = (os.getenv("GMAIL_SENDER") or os.getenv("SMTP_FROM") or "").strip()
-
-    if not all([client_id, client_secret, refresh_token, sender]):
-        return False, "Gmail API credentials not configured"
-
-    try:
-        token_data = urllib.parse.urlencode(
+        "sender": {
+            "name": sender_name,
+            "email": sender_email,
+        },
+        "to": [
             {
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "refresh_token": refresh_token,
-                "grant_type": "refresh_token",
+                "email": to_email,
             }
-        ).encode("utf-8")
-        token_req = urllib.request.Request(
-            "https://oauth2.googleapis.com/token",
-            data=token_data,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        with urllib.request.urlopen(token_req, timeout=15) as resp:
-            access_token = json.loads(resp.read().decode("utf-8")).get("access_token")
+        ],
+        "subject": "HRMS Portal — Password Reset OTP",
+        "textContent": (
+            f"Your OTP for HRMS Portal password reset is: {otp_code}\n\n"
+            f"This OTP is valid for 10 minutes. Do not share it with anyone."
+        ),
+        "htmlContent": (
+            "<div style='font-family: Arial, sans-serif; line-height: 1.5;'>"
+            "<h2>HRMS Portal — Password Reset OTP</h2>"
+            f"<p>Your 6-digit OTP is: <strong style='font-size: 20px; letter-spacing: 3px;'>{otp_code}</strong></p>"
+            "<p>This OTP is valid for <strong>10 minutes</strong>. If you did not request this, ignore this email.</p>"
+            "</div>"
+        ),
+    }
 
-        if not access_token:
-            return False, "Failed to obtain Gmail access token"
+    req = urllib.request.Request(
+        BREVO_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
 
-        msg = MIMEText(
-            f"Hello,\n\n"
-            f"Your 6-digit OTP to reset your HRMS Portal password is: {otp_code}\n"
-            f"This OTP is valid for 10 minutes.\n\n"
-            f"If you did not request this, please ignore this email."
-        )
-        msg["From"] = sender
-        msg["To"] = to_email
-        msg["Subject"] = "HRMS Portal — Password Reset OTP"
-
-        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
-        send_payload = json.dumps({"raw": raw_b64}).encode("utf-8")
-        send_req = urllib.request.Request(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-            data=send_payload,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(send_req, timeout=15) as resp:
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             if 200 <= resp.status < 300:
                 return True, None
-            return False, f"Gmail API returned status {resp.status}"
+            return False, f"Brevo returned HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        return False, f"HTTP Error {exc.code}: {exc.reason} {body}".strip()
     except Exception as exc:
         return False, str(exc)
 
 
 @router.post("/login")
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    clean_email = payload.email.strip().lower()
+    email = payload.email.strip().lower()
     row = db.execute(
         text(
-            "SELECT id, name, email, department, role, password, salary FROM employees WHERE LOWER(email) = LOWER(:email)"
+            """
+            SELECT id, full_name, email, password, department, designation, role, salary, is_active
+            FROM employees
+            WHERE LOWER(email) = :email
+            """
         ),
-        {"email": clean_email},
-    ).fetchone()
+        {"email": email},
+    ).mappings().first()
 
-    if not row:
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if not row or not _verify_password(payload.password, row["password"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    emp = dict(row._mapping)
-    if not _verify_password(payload.password, emp.get("password")):
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if row.get("is_active") is False:
+        raise HTTPException(status_code=403, detail="Employee account is inactive")
 
-    token = _create_access_token(emp)
-    user_obj = {
-        "id": emp["id"],
-        "name": emp["name"],
-        "email": emp["email"],
-        "department": emp.get("department") or "Engineering",
-        "role": emp.get("role") or "employee",
-        "salary": emp.get("salary") if emp.get("salary") is not None else 50000,
-    }
+    token = _create_access_token(row["id"], row["email"], row["role"] or "employee")
     return {
         "access_token": token,
-        "token": token,
         "token_type": "bearer",
-        "user": user_obj,
-        "employee": user_obj,
+        "employee": {
+            "id": row["id"],
+            "name": row["full_name"],
+            "full_name": row["full_name"],
+            "email": row["email"],
+            "department": row["department"] or "Engineering",
+            "designation": row["designation"] or "",
+            "role": row["role"] or "employee",
+            "salary": float(row["salary"]) if row["salary"] is not None else 0.0,
+        },
     }
 
 
 @router.get("/me")
-def get_me(current_user=Depends(get_current_user)):
-    return {"user": current_user, "employee": current_user}
+def me(current_user: dict = Depends(get_current_user)):
+    return current_user
 
 
-@router.post("/forgot-password")
-@router.post("/send-otp")
-def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
-    ensure_otp_table(db)
-    clean_email = payload.email.strip().lower()
-
+def _issue_otp(email_raw: str, db: Session):
+    email = email_raw.strip().lower()
     emp = db.execute(
-        text("SELECT id, name, email FROM employees WHERE LOWER(email) = LOWER(:email)"),
-        {"email": clean_email},
-    ).fetchone()
+        text("SELECT id, email FROM employees WHERE LOWER(email) = :email"),
+        {"email": email},
+    ).mappings().first()
+
     if not emp:
-        raise HTTPException(
-            status_code=404,
-            detail="No employee account found with this email address.",
-        )
+        raise HTTPException(status_code=404, detail="No employee account found with this email address.")
+
+    _ensure_otp_table(db)
 
     otp_code = f"{random.randint(100000, 999999)}"
-    expires_at = datetime.utcnow() + timedelta(minutes=10)
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).replace(tzinfo=None)
 
     db.execute(
-        text("UPDATE password_reset_otps SET used = TRUE WHERE LOWER(email) = LOWER(:email) AND used = FALSE"),
-        {"email": clean_email},
+        text("UPDATE password_reset_otps SET used = TRUE WHERE LOWER(email) = :email AND used = FALSE"),
+        {"email": email},
     )
     db.execute(
         text(
@@ -297,109 +264,125 @@ def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db
             VALUES (:email, :otp_code, :expires_at, FALSE)
             """
         ),
-        {"email": clean_email, "otp_code": otp_code, "expires_at": expires_at},
+        {
+            "email": email,
+            "otp_code": otp_code,
+            "expires_at": expires_at,
+        },
     )
     db.commit()
 
-    sent, smtp_err = _send_otp_email(clean_email, otp_code)
-    if sent:
-        return {"message": f"6-digit OTP sent to {clean_email}.", "email": clean_email}
+    sent, err = _send_otp_email(email, otp_code)
+    if not sent:
+        raise HTTPException(status_code=502, detail=f"Failed to send OTP email: {err}")
 
-    return {
-        "message": f"OTP generated for {clean_email} (SMTP notice: {smtp_err}).",
-        "email": clean_email,
-        "otp_hint": otp_code,
-    }
+    return {"message": f"6-digit OTP sent to {email}.", "email": email}
+
+
+@router.post("/forgot-password")
+def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    return _issue_otp(payload.email, db)
+
+
+@router.post("/send-otp")
+def send_otp(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    return _issue_otp(payload.email, db)
 
 
 @router.post("/verify-otp")
 def verify_otp(payload: VerifyOtpRequest, db: Session = Depends(get_db)):
-    ensure_otp_table(db)
-    clean_email = payload.email.strip().lower()
-    clean_otp = (payload.otp or payload.otp_code or "").strip()
+    email = payload.email.strip().lower()
+    otp = payload.otp.strip()
+    _ensure_otp_table(db)
 
     row = db.execute(
         text(
             """
             SELECT id, expires_at, used
             FROM password_reset_otps
-            WHERE LOWER(email) = LOWER(:email)
-              AND otp_code = :otp_code
-              AND used = FALSE
-              AND expires_at > CURRENT_TIMESTAMP
+            WHERE LOWER(email) = :email AND otp_code = :otp
             ORDER BY id DESC
             LIMIT 1
             """
         ),
-        {"email": clean_email, "otp_code": clean_otp},
-    ).fetchone()
+        {"email": email, "otp": otp},
+    ).mappings().first()
 
-    if not row:
-        raise HTTPException(status_code=400, detail="Invalid or expired OTP.")
+    if not row or row["used"]:
+        raise HTTPException(status_code=400, detail="Invalid or already used OTP")
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if row["expires_at"] < now_utc:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
 
     return {"valid": True, "message": "OTP verified successfully."}
 
 
-@router.post("/reset-password-otp")
-@router.post("/reset-password")
-def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
-    ensure_otp_table(db)
-    clean_email = payload.email.strip().lower()
-    clean_otp = (payload.otp or payload.otp_code or "").strip()
-    raw_new_pw = (payload.new_password or payload.password or "").strip()
+def _apply_password_reset(email_raw: str, otp_raw: str, new_password: str, db: Session):
+    email = email_raw.strip().lower()
+    otp = otp_raw.strip()
 
-    if len(raw_new_pw) < 4:
-        raise HTTPException(status_code=400, detail="New password must be at least 4 characters.")
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters long.")
 
-    hashed_pw = _hash_password(raw_new_pw)
+    _ensure_otp_table(db)
 
-    if clean_otp:
-        otp_row = db.execute(
-            text(
-                """
-                SELECT id
-                FROM password_reset_otps
-                WHERE LOWER(email) = LOWER(:email)
-                  AND otp_code = :otp_code
-                  AND used = FALSE
-                  AND expires_at > CURRENT_TIMESTAMP
-                ORDER BY id DESC
-                LIMIT 1
-                """
-            ),
-            {"email": clean_email, "otp_code": clean_otp},
-        ).fetchone()
-        if not otp_row:
-            raise HTTPException(status_code=400, detail="Invalid or expired OTP.")
-        db.execute(
-            text("UPDATE password_reset_otps SET used = TRUE WHERE id = :id"),
-            {"id": otp_row._mapping["id"]},
-        )
-
-    updated = db.execute(
+    row = db.execute(
         text(
             """
-            UPDATE employees
-            SET password = :password
-            WHERE LOWER(email) = LOWER(:email)
-            RETURNING id
+            SELECT id, expires_at, used
+            FROM password_reset_otps
+            WHERE LOWER(email) = :email AND otp_code = :otp
+            ORDER BY id DESC
+            LIMIT 1
             """
         ),
-        {"password": hashed_pw, "email": clean_email},
-    ).fetchone()
-    if not updated:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+        {"email": email, "otp": otp},
+    ).mappings().first()
+
+    if not row or row["used"]:
+        raise HTTPException(status_code=400, detail="Invalid or already used OTP")
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if row["expires_at"] < now_utc:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    hashed = _hash_password(new_password)
+
+    updated = db.execute(
+        text("UPDATE employees SET password = :password WHERE LOWER(email) = :email"),
+        {"password": hashed, "email": email},
+    )
+    if updated.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Employee account not found")
 
     db.execute(
         text(
             """
-            UPDATE employee_credentials_log
-            SET access_password = :plain_pw, updated_at = CURRENT_TIMESTAMP
-            WHERE LOWER(email) = LOWER(:email)
+            INSERT INTO employee_credentials_log (email, access_password, updated_at)
+            VALUES (:email, :access_password, CURRENT_TIMESTAMP)
+            ON CONFLICT (email) DO UPDATE
+            SET access_password = EXCLUDED.access_password,
+                updated_at = CURRENT_TIMESTAMP
             """
         ),
-        {"plain_pw": raw_new_pw, "email": clean_email},
+        {"email": email, "access_password": new_password},
+    )
+
+    db.execute(
+        text("UPDATE password_reset_otps SET used = TRUE WHERE id = :id"),
+        {"id": row["id"]},
     )
     db.commit()
 
-    return {"message": "Password reset successful. You can now sign in."}
+    return {"message": "Password reset successful. You can now log in with your new password."}
+
+
+@router.post("/reset-password")
+def reset_password(payload: ResetPasswordOtpRequest, db: Session = Depends(get_db)):
+    return _apply_password_reset(payload.email, payload.otp, payload.new_password, db)
+
+
+@router.post("/reset-password-otp")
+def reset_password_otp(payload: ResetPasswordOtpRequest, db: Session = Depends(get_db)):
+    return _apply_password_reset(payload.email, payload.otp, payload.new_password, db)
