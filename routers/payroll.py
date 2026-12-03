@@ -83,7 +83,7 @@ def list_payroll_slips(
         SELECT
             p.id,
             p.employee_id,
-            e.name AS employee_name,
+            e.full_name AS employee_name,
             e.email AS employee_email,
             e.department AS department,
             e.role AS role,
@@ -127,7 +127,7 @@ def get_employee_payroll(
             SELECT
                 p.id,
                 p.employee_id,
-                e.name AS employee_name,
+                e.full_name AS employee_name,
                 e.email AS employee_email,
                 e.department AS department,
                 e.role AS role,
@@ -159,7 +159,7 @@ def generate_payslip(
     ensure_payroll_table(db)
 
     emp = db.execute(
-        text("SELECT id, name, email, department, role, salary FROM employees WHERE id = :emp_id"),
+        text("SELECT id, full_name AS name, email, department, role, salary FROM employees WHERE id = :emp_id"),
         {"emp_id": payload.employee_id},
     ).fetchone()
     if not emp:

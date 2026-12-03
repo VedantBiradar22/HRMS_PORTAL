@@ -115,11 +115,11 @@ def _sync_credentials_log(
         text(
             """
             INSERT INTO employee_credentials_log
-                (employee_id, name, email, department, role, access_password, updated_at)
+                (employee_id, full_name, email, department, role, access_password, updated_at)
             VALUES
                 (:employee_id, :name, :email, :department, :role, :access_password, CURRENT_TIMESTAMP)
             ON CONFLICT (employee_id) DO UPDATE SET
-                name = EXCLUDED.name,
+                full_name = EXCLUDED.full_name,
                 email = EXCLUDED.email,
                 department = EXCLUDED.department,
                 role = EXCLUDED.role,
@@ -164,7 +164,7 @@ def list_employees(
     ensure_employees_columns(db)
 
     query = """
-        SELECT id, name, email, department, role, salary, phone, created_at
+        SELECT id, full_name AS name, email, department, role, salary, phone, created_at
         FROM employees
         WHERE 1=1
     """
@@ -182,7 +182,7 @@ def list_employees(
         q = f"%{search.strip()}%"
         query += """
             AND (
-                LOWER(name) LIKE LOWER(:q)
+                LOWER(full_name) LIKE LOWER(:q)
                 OR LOWER(email) LIKE LOWER(:q)
                 OR LOWER(department) LIKE LOWER(:q)
                 OR LOWER(role) LIKE LOWER(:q)
@@ -221,9 +221,9 @@ def create_employee(
 
     insert_sql = text(
         """
-        INSERT INTO employees (name, email, department, role, password, salary, phone)
+        INSERT INTO employees (full_name, email, department, role, password, salary, phone)
         VALUES (:name, :email, :department, :role, :password, :salary, :phone)
-        RETURNING id, name, email, department, role, salary, phone, created_at
+        RETURNING id, full_name AS name, email, department, role, salary, phone, created_at
         """
     )
     insert_params = {
@@ -274,7 +274,7 @@ def update_employee(
     ensure_employees_columns(db)
 
     current = db.execute(
-        text("SELECT id, name, email, department, role, salary, phone, created_at FROM employees WHERE id = :id"),
+        text("SELECT id, full_name AS name, email, department, role, salary, phone, created_at FROM employees WHERE id = :id"),
         {"id": employee_id},
     ).fetchone()
     if not current:
@@ -308,7 +308,7 @@ def update_employee(
             text(
                 f"""
                 UPDATE employees
-                SET name = :name,
+                SET full_name = :name,
                     email = :email,
                     department = :department,
                     role = :role,
@@ -316,7 +316,7 @@ def update_employee(
                     phone = :phone
                     {password_clause}
                 WHERE id = :id
-                RETURNING id, name, email, department, role, salary, phone, created_at
+                RETURNING id, full_name AS name, email, department, role, salary, phone, created_at
                 """
             ),
             params,

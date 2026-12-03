@@ -79,13 +79,13 @@ def list_leaves(
         SELECT
             l.id,
             l.employee_id,
-            e.name AS employee_name,
+            e.full_name AS employee_name,
             e.email AS employee_email,
             e.department AS department,
             l.leave_type,
             l.start_date,
             l.end_date,
-            l.days,
+            
             l.reason,
             l.status,
             l.created_at
@@ -120,7 +120,7 @@ def create_leave(
         raise HTTPException(status_code=400, detail="End date cannot be before start date.")
 
     emp = db.execute(
-        text("SELECT id, name, email, department FROM employees WHERE id = :emp_id"),
+        text("SELECT id, full_name AS name, email, department FROM employees WHERE id = :emp_id"),
         {"emp_id": payload.employee_id},
     ).fetchone()
     if not emp:
@@ -148,7 +148,7 @@ def create_leave(
     db.commit()
 
     data = dict(inserted._mapping)
-    data["employee_name"] = emp._mapping["name"]
+    data["employee_name"] = emp._mapping["full_name"]
     data["employee_email"] = emp._mapping["email"]
     data["department"] = emp._mapping["department"]
     return _serialize_leave(type("RowObj", (), {"_mapping": data})())
@@ -184,12 +184,12 @@ def update_leave_status(
     db.commit()
 
     emp = db.execute(
-        text("SELECT name, email, department FROM employees WHERE id = :emp_id"),
+        text("SELECT full_name AS name, email, department FROM employees WHERE id = :emp_id"),
         {"emp_id": updated._mapping["employee_id"]},
     ).fetchone()
     data = dict(updated._mapping)
     if emp:
-        data["employee_name"] = emp._mapping["name"]
+        data["employee_name"] = emp._mapping["full_name"]
         data["employee_email"] = emp._mapping["email"]
         data["department"] = emp._mapping["department"]
     return _serialize_leave(type("RowObj", (), {"_mapping": data})())
